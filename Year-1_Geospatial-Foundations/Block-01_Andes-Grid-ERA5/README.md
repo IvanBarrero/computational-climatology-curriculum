@@ -37,6 +37,19 @@ For each grid cell $(\phi, \lambda)$ and elevation tier $k$, the mean diurnal cy
 
 $$\text{DTR}_k = \max_{h} \overline{T}_k(h) - \min_{h} \overline{T}_k(h)$$
 
+### Vapor Pressure & Relative Humidity ($\text{RH}$)
+Using 2m air temperature ($T$, `t2m`) and 2m dew point temperature ($T_d$, `d2m`) converted from Kelvin to degrees Celsius ($T_{^\circ\text{C}} = T_{\text{K}} - 273.15$), saturation vapor pressure ($e_s$) and actual vapor pressure ($e$) are computed via the Bolton (1980) empirical form of the Clausius-Clapeyron relation (in $\text{hPa}$):
+
+$$e_s(T) = 6.112 \exp\left(\frac{17.67 \, T}{T + 243.5}\right), \qquad e(T_d) = 6.112 \exp\left(\frac{17.67 \, T_d}{T_d + 243.5}\right)$$
+
+Relative humidity ($\text{RH}$, in $\%$) is then derived as the ratio of actual to saturation vapor pressure:
+
+$$\text{RH} = 100 \times \frac{e(T_d)}{e_s(T)} = 100 \times \exp\left(\frac{17.67 \, T_d}{T_d + 243.5} - \frac{17.67 \, T}{T + 243.5}\right)$$
+
+> **Physical Note on Moisture Metrics:** Because $\text{RH}$ varies inversely with air temperature through $e_s(T)$, both metrics are required to separate thermal effects from true moisture transport without needing surface pressure fields:
+> * **Actual Vapor Pressure ($e$) or Dew Point ($T_d$):** Tracks true changes in atmospheric water vapor content (e.g., daytime upslope moisture advection along Andean valleys).
+> * **Relative Humidity ($\text{RH}$):** Measures proximity to saturation (e.g., nocturnal radiative cooling, dew point convergence, and cloud/fog immersion in high-altitude páramos).
+
 ---
 
 ## 3. Directory Structure
