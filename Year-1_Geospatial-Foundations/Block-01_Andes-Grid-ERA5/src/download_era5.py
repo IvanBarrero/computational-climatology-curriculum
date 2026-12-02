@@ -74,7 +74,20 @@ def main():
     print(f"File downloading succeessful?: {result}")
 
 
-    # --- Step 2: Hourly 2m Temperature & Dewpoint (2012–2025) ---
+    # --- Step 2: Time-invariant Land Sea Mask ---
+    land_mask_path = DOWNLOAD_DIR / "era5_colombia_land_mask.nc"
+    land_mask_request = base_request | {
+        "variable": ["land_sea_mask"],
+        "year": ["2025"],
+        "month": ["01"],
+        "day": ["01"],
+        "time": ["00:00"],
+    }
+    result = safe_retrieve(client, DATASET, land_mask_request, land_mask_path)
+    print(f"File downloading succeessful?: {result}")
+
+
+    # --- Step 3: Hourly 2m Temperature & Dewpoint (2012–2025) ---
     monthly_base_request = base_request | {
         "variable": [
             "2m_dewpoint_temperature",

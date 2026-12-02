@@ -10,32 +10,43 @@
 
 ## 1. Scientific & Engineering Objective
 
-This micro-research applies data-oriented array programming and Climate and Forecast (`CF-1.X`) metadata conventions to analyze the **diurnal (24-hour) surface air temperature cycle** across Colombia's complex Andean topography.
+This micro-research applies data-oriented array programming and Climate and Forecast (`CF-1.X`) metadata conventions to analyze the **diurnal (24-hour) surface air temperature cycle** across Colombia's complex Andean topography over a **14-year climatological period (2012–2025)**. This multi-year window uses complete calendar years available at the time of analysis and spans two major El Niño–Southern Oscillation (ENSO) warm phases to reduce single-year climatic bias.
 
 Rather than relying on slow iterative loops over latitude, longitude, and time dimensions, this pipeline uses lazy Dask chunking and vectorized Xarray operations to:
-1. Extract a regional spatiotemporal subset over Colombia from global/continental ERA5 NetCDF4 archives.
-2. Convert ERA5 surface geopotential ($\Phi$) into geometric model mesh elevation ($z$) to stratify grid cells into distinct Andean altitudinal belts.
-3. Align UTC timestamps to **Colombia Local Solar Time (`COT = UTC-5`)** and compute vectorized hourly climatologies, diurnal temperature ranges ($\text{DTR}$), and environmental lapse rates across elevation tiers.
+1. Extract a regional spatiotemporal subset over Colombia (`2012–2025`) from ERA5 NetCDF4 archives.
+2. Convert ERA5 surface geopotential ($\Phi$) into geometric model mesh elevation ($z$) and apply the ERA5 land-sea mask (`lsm > 0.5`) to isolate terrestrial grid cells into distinct Andean altitudinal belts.
+3. Align UTC timestamps to **Colombia Local Solar Time (`COT = UTC-5`)** and compute vectorized hourly climatologies, diurnal temperature ranges ($\text{DTR}$), moisture evolution ($e$ and $\text{RH}$), and near-surface environmental lapse rates ($\Gamma$) across elevation tiers.
 
 ---
 
 ## 2. Physical & Mathematical Formulation
 
-### Mesh Elevation from Surface Geopotential
-ERA5 stores surface topography as surface geopotential $\Phi$ (variable `z`, in $\text{m}^2\,\text{s}^{-2}$). Geometric height above sea level is approximated using standard gravity ($g_0 = 9.80665\,\text{m}\,\text{s}^{-2}$):
+### Mesh Elevation & Land-Sea Masking
+ERA5 stores surface topography as time-invariant surface geopotential $\Phi$ (variable `z`, in $\text{m}^2\,\text{s}^{-2}$). Geometric height above sea level is approximated using standard gravity ($g_0 = 9.80665\,\text{m}\,\text{s}^{-2}$):
 
 $$z = \frac{\Phi}{g_0}$$
 
+To prevent the high thermal inertia of Pacific and Caribbean marine cells from dampening coastal lowland diurnal cycles (and to exclude coastal spectral-truncation undershoots where $z < 0$), grid cells are restricted to terrestrial surfaces using the ERA5 fractional land-sea mask (`lsm`):
+
+$$\text{Land Mask}: \quad \text{lsm}(\phi, \lambda) > 0.5$$
+
 ### Altitudinal Stratification Tiers
-Grid cells within the Colombian bounding box are masked into three topographic regimes:
-* **Lowlands (Tierras Calientes):** $z < 1000\text{ m}$ (Amazon, Orinoquía, Caribbean & Pacific plains)
-* **Mid-Elevation Andes (Tierras Templadas/Frías):** $1000\text{ m} \le z \le 2500\text{ m}$ (Inter-Andean valleys & coffee belt slopes)
-* **High Andes & Páramo:** $z > 2500\text{ m}$ (High cordillera crests & alpine ecosystems)
+Terrestrial grid cells within the Colombian bounding box are masked into three topographic regimes:
+- **Lowlands (Tierras Calientes):** $z < 1000\text{ m}$ (Amazon, Orinoquía, Caribbean & Pacific plains)
+- **Mid-Elevation Andes (Tierras Templadas/Frías):** $1000\text{ m} \le z \le 2500\text{ m}$ (Inter-Andean valleys & coffee belt slopes)
+- **High Andes & Páramo:** $z > 2500\text{ m}$ (High cordillera crests & alpine ecosystems)
 
 ### Diurnal Temperature Range ($\text{DTR}$)
-For each grid cell $(\phi, \lambda)$ and elevation tier $k$, the mean diurnal cycle $\overline{T}_k(h)$ is computed across local solar hours $h \in \{0, 1, \dots, 23\}$:
+For each terrestrial grid cell $(\phi, \lambda)$ and elevation tier $k$, the mean diurnal cycle $\overline{T}_k(h)$ is computed across local solar hours $h \in \{0, 1, \dots, 23\}$:
 
 $$\text{DTR}_k = \max_{h} \overline{T}_k(h) - \min_{h} \overline{T}_k(h)$$
+
+### Near-Surface Environmental Lapse Rate ($\Gamma$)
+To quantify vertical thermal stratification across Andean belts, the effective near-surface environmental lapse rate between adjacent elevation tiers $i$ (lower) and $j$ (upper) at local solar hour $h$ is defined as:
+
+$$\Gamma_{i,j}(h) = -\frac{\overline{T}_j(h) - \overline{T}_i(h)}{\overline{z}_j - \overline{z}_i}$$
+
+where $\overline{T}_k(h)$ is the tier-mean 2m air temperature (in $^\circ\text{C}$) and $\overline{z}_k$ is the tier-mean geometric elevation (in $\text{km}$), yielding $\Gamma$ in $^\circ\text{C}\,\text{km}^{-1}$. Comparing $\Gamma(h)$ between peak afternoon solar heating and nocturnal cooling captures diurnal boundary-layer destabilization and valley-to-ridge thermal decoupling.
 
 ### Vapor Pressure & Relative Humidity ($\text{RH}$)
 Using 2m air temperature ($T$, `t2m`) and 2m dew point temperature ($T_d$, `d2m`) converted from Kelvin to degrees Celsius ($T_{^\circ\text{C}} = T_{\text{K}} - 273.15$), saturation vapor pressure ($e_s$) and actual vapor pressure ($e$) are computed via the Bolton (1980) empirical form of the Clausius-Clapeyron relation (in $\text{hPa}$):
