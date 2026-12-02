@@ -7,12 +7,46 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 FIGURES_DIR = PROJECT_ROOT / "figures"
 
+# Mask name constants
+TIER_LOWLANDS = "lowlands"
+TIER_MID_ANDES = "mid_andes"
+TIER_HIGH_ANDES = "high_andes"
+
 # Physical constants
 G0 = 9.80665  # Standard gravity (m s^-2)
 
 
-def load_and_validate_data(data_dir: Path) -> tuple[xr.Dataset, xr.DataArray]:
-    """Load ERA5 hourly variables and surface geopotential, validating grid and time integrity."""
+def _load_and_validate_static_var(
+    data_dir: Path,
+    filename: str,
+    var_name: str,
+    ref_ds: xr.Dataset,
+    label: str,
+) -> xr.DataArray:
+    """Load a static 2D ERA5 variable, strip valid_time, check NaNs, and verify grid alignment."""
+    print(f"Loading and validating {label}...")
+    ds_static = xr.open_dataset(data_dir / filename)
+    ds_static = ds_static.drop_vars(["number", "expver"], errors="ignore")
+    if "valid_time" in ds_static.dims:
+        ds_static = ds_static.squeeze("valid_time", drop=True)
+    elif "valid_time" in ds_static.coords:
+        ds_static = ds_static.reset_coords("valid_time", drop=True)
+
+    nan_count = ds_static[var_name].isnull().sum().compute().item()
+    assert nan_count == 0, f"Validation Error: Found {nan_count} NaNs in '{var_name}'."
+
+    assert ref_ds["latitude"].equals(ds_static["latitude"]), (
+        f"Validation Error: Latitude coordinates do not match between datasets ({label})."
+    )
+    assert ref_ds["longitude"].equals(ds_static["longitude"]), (
+        f"Validation Error: Longitude coordinates do not match between datasets ({label})."
+    )
+
+    return ds_static[var_name]
+
+
+def load_and_validate_data(data_dir: Path) -> tuple[xr.Dataset, xr.DataArray, xr.DataArray]:
+    """Load ERA5 hourly variables, surface geopotential, and land-sea mask with integrity checks."""
     print("Loading hourly temperature and dewpoint datasets...")
     # NOTE: Using chunks={"valid_time": -1, ...} loads all time steps per chunk.
     # For large multi-year datasets, consider tuning time chunks (e.g., {"valid_time": 8760})
@@ -39,40 +73,41 @@ def load_and_validate_data(data_dir: Path) -> tuple[xr.Dataset, xr.DataArray]:
         f"Validation Error: Expected {expected_times} timestamps, found {len(ds.valid_time)}."
     )
 
-    print("Loading and validating surface geopotential...")
-    ds_geo = xr.open_dataset(data_dir / "era5_colombia_geopotential.nc")
-    ds_geo = ds_geo.drop_vars(["number", "expver"], errors="ignore")
-    ds_geo = ds_geo.squeeze("valid_time", drop=True)
-
-    # 3. Validate NaNs in geopotential
-    geo_nan_count = ds_geo["z"].isnull().sum().compute().item()
-    assert geo_nan_count == 0, f"Validation Error: Found {geo_nan_count} NaNs in 'z'."
-
-    # 4. Validate spatial grid alignment
-    assert ds["latitude"].equals(ds_geo["latitude"]), (
-        "Validation Error: Latitude coordinates do not match between datasets."
+    # 3. Validate static surface variables
+    z = _load_and_validate_static_var(
+        data_dir=data_dir,
+        filename="era5_colombia_geopotential.nc",
+        var_name="z",
+        ref_ds=ds,
+        label="geopotential",
     )
-    assert ds["longitude"].equals(ds_geo["longitude"]), (
-        "Validation Error: Longitude coordinates do not match between datasets."
+    lsm = _load_and_validate_static_var(
+        data_dir=data_dir,
+        filename="era5_colombia_land_mask.nc",
+        var_name="lsm",
+        ref_ds=ds,
+        label="land_mask",
     )
 
     print("All data integrity and coordinate checks passed successfully.")
-    return ds, ds_geo["z"]
-
+    return ds, z, lsm
 
 # ==============================================================================
 # PIPELINE SCHEMA (Next Steps to Implement)
 # ==============================================================================
 
 
-def compute_elevation_masks(geopotential: xr.DataArray) -> dict[str, xr.DataArray]:
-    """Convert surface geopotential (m^2 s^-2) to geometric height (m) and create tier masks."""
-    # TODO: Compute z = geopotential / G0
-    # TODO: Return boolean masks for:
-    #   - 'lowlands': z < 1000
-    #   - 'mid_andes': (z >= 1000) & (z <= 2500)
-    #   - 'high_andes': z > 2500
-    pass
+def compute_elevation_masks(
+    elevation: xr.DataArray, land_mask: xr.DataArray
+) -> dict[str, xr.DataArray]:
+    """Build land tier masks."""
+    elevation_masks = {}
+    
+    elevation_masks[TIER_LOWLANDS] = (land_mask > 0.5) & (elevation < 1000)
+    elevation_masks[TIER_MID_ANDES] = (land_mask > 0.5) & (elevation >= 1000) & (elevation <= 2500)
+    elevation_masks[TIER_HIGH_ANDES] = (land_mask > 0.5) & (elevation > 2500)
+
+    return elevation_masks
 
 
 def derive_moisture_variables(ds: xr.Dataset) -> xr.Dataset:
@@ -84,12 +119,17 @@ def derive_moisture_variables(ds: xr.Dataset) -> xr.Dataset:
 
 
 def compute_diurnal_climatology(
-    ds: xr.Dataset, tier_masks: dict[str, xr.DataArray]
+    ds: xr.Dataset,
+    tier_masks: dict[str, xr.DataArray],
+    elevation: xr.DataArray,
 ) -> xr.Dataset:
-    """Shift UTC to COT (UTC-5) and compute hourly means and DTR per elevation tier."""
-    # TODO: Shift valid_time by -5 hours (or map .dt.hour to local solar hour)
+    """Shift UTC to COT (UTC-5) and compute hourly means, DTR, and lapse rates per tier."""
+    # TODO: Shift valid_time by -5 hours (COT = UTC-5) and extract local solar hour (0..23)
     # TODO: Group by local hour (0..23) and compute mean T, e, and RH
     # TODO: Aggregate spatially across each elevation mask and calculate DTR (max - min)
+    # TODO: Compute tier-mean elevation z_bar (in km) and tier-mean T_bar(h) (in °C)
+    # TODO: Compute near-surface environmental lapse rate Gamma(h) = -(T_j - T_i) / (z_j - z_i)
+    #       across adjacent elevation tiers (lowlands -> mid_andes, mid_andes -> high_andes)
     pass
 
 
@@ -98,18 +138,20 @@ def generate_figures(
 ) -> None:
     """Generate and save spatial elevation tier map and diurnal cycle plots."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    # TODO: Plot and save 'andes_elevation_tiers_map.png'
-    # TODO: Plot and save 'diurnal_cycle_by_altitude.png'
+    # TODO: Plot and save 'andes_elevation_tiers_map.png' (showing land mask / elevation tiers)
+    # TODO: Plot and save 'diurnal_cycle_by_altitude.png' (T, e, RH, and/or lapse rate across tiers)
     pass
 
 
 def main() -> None:
-    ds, geopotential = load_and_validate_data(DATA_DIR)
+    ds, geopotential, land_mask = load_and_validate_data(DATA_DIR)
+    # Convert surface geopotential (m^2 s^-2) to geometric height (m)
+    elevation = geopotential / G0
 
-    # tier_masks = compute_elevation_masks(geopotential)
+    tier_masks = compute_elevation_masks(elevation, land_mask)
     # ds = derive_moisture_variables(ds)
-    # diurnal_stats = compute_diurnal_climatology(ds, tier_masks)
-    # generate_figures(geopotential / G0, diurnal_stats, FIGURES_DIR)
+    # diurnal_stats = compute_diurnal_climatology(ds, tier_masks, elevation)
+    # generate_figures(elevation, diurnal_stats, FIGURES_DIR)
 
 
 if __name__ == "__main__":
