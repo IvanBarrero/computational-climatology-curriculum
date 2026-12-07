@@ -1,8 +1,13 @@
-import cdsapi
-from pathlib import Path
 import time
+import zipfile
+from pathlib import Path
+import cdsapi
 
-REPO_ROOT = Path(__file__).resolve().parent.parent if "__file__" in globals() else Path.cwd().parent
+REPO_ROOT = (
+    Path(__file__).resolve().parent.parent
+    if "__file__" in globals()
+    else Path.cwd().parent
+)
 DOWNLOAD_DIR = REPO_ROOT / "data"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -12,8 +17,35 @@ base_request = {
     "product_type": ["reanalysis"],
     "data_format": "netcdf",
     "download_format": "unarchived",
-    "area": [13, -79, -4, -66]
+    "area": [13, -79, -4, -66],
 }
+
+
+def _extract_if_zip(path: Path) -> None:
+    """If CDS returned a zip archive, extract its NetCDF member to `path`."""
+    if not zipfile.is_zipfile(path):
+        return
+
+    extract_dir = path.parent / f"_extract_{path.stem}"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            nc_members = [name for name in zf.namelist() if name.endswith(".nc")]
+            if not nc_members:
+                raise RuntimeError(f"Zip archive {path.name} contained no .nc file.")
+            zf.extract(nc_members[0], path=extract_dir)
+            extracted_nc = extract_dir / nc_members[0]
+            extracted_nc.replace(path)
+    finally:
+        for item in extract_dir.rglob("*"):
+            if item.is_file():
+                item.unlink()
+        for folder in sorted(extract_dir.rglob("*"), reverse=True):
+            if folder.is_dir():
+                folder.rmdir()
+        if extract_dir.exists():
+            extract_dir.rmdir()
+
 
 def safe_retrieve(
     client: cdsapi.Client,
@@ -32,14 +64,17 @@ def safe_retrieve(
 
     for attempt in range(1, max_retries + 1):
         try:
-            print(f"[FETCH] Downloading {target_path.name} (Attempt {attempt}/{max_retries})...")
+            print(
+                f"[FETCH] Downloading {target_path.name} "
+                f"(Attempt {attempt}/{max_retries})..."
+            )
             client.retrieve(dataset, request, str(temp_path))
+            _extract_if_zip(temp_path)
             temp_path.rename(target_path)
             print(f"[OK] Saved {target_path.name}")
             return True
 
         except Exception as err:
-            # Remove incomplete .part file before retrying or moving on
             if temp_path.exists():
                 temp_path.unlink()
 
@@ -53,8 +88,10 @@ def safe_retrieve(
     print(f"[ERROR] Giving up on {target_path.name} after {max_retries} attempts.")
     return False
 
-def main():
+
+def main() -> None:
     client = cdsapi.Client()
+    failed_files: list[str] = []
 
     # Clean up any leftover partial downloads from interrupted runs
     for part_file in DOWNLOAD_DIR.glob("*.part"):
@@ -70,9 +107,10 @@ def main():
         "day": ["01"],
         "time": ["00:00"],
     }
-    result = safe_retrieve(client, DATASET, geopotential_request, geopotential_path)
-    print(f"File downloading succeessful?: {result}")
-
+    ok = safe_retrieve(client, DATASET, geopotential_request, geopotential_path)
+    print(f"File download successful? {ok}")
+    if not ok:
+        failed_files.append(geopotential_path.name)
 
     # --- Step 2: Time-invariant Land Sea Mask ---
     land_mask_path = DOWNLOAD_DIR / "era5_colombia_land_mask.nc"
@@ -83,16 +121,16 @@ def main():
         "day": ["01"],
         "time": ["00:00"],
     }
-    result = safe_retrieve(client, DATASET, land_mask_request, land_mask_path)
-    print(f"File downloading succeessful?: {result}")
+    ok = safe_retrieve(client, DATASET, land_mask_request, land_mask_path)
+    print(f"File download successful? {ok}")
+    if not ok:
+        failed_files.append(land_mask_path.name)
 
-
-    # --- Step 3: Hourly 2m Temperature & Dewpoint (2012–2025) ---
+    # --- Step 3: Hourly 2m Temperature (2012-2025) ---
+    # Note: Existing local archives use the *_2m-temp_2m-dew_* filename pattern;
+    # keep that naming convention so download and processing scripts stay aligned.
     monthly_base_request = base_request | {
-        "variable": [
-            "2m_dewpoint_temperature",
-            "2m_temperature",
-        ],
+        "variable": ["2m_temperature"],
         "day": [f"{d:02d}" for d in range(1, 32)],
         "time": [f"{h:02d}:00" for h in range(24)],
     }
@@ -106,8 +144,15 @@ def main():
                 "year": [f"{year}"],
                 "month": [f"{month:02d}"],
             }
-            result = safe_retrieve(client, DATASET, request, file_path)
-            print(f"File downloading succeessful? {result}")
+            ok = safe_retrieve(client, DATASET, request, file_path)
+            print(f"File download successful? {ok}")
+            if not ok:
+                failed_files.append(filename)
+
+    if failed_files:
+        print(f"[SUMMARY] Completed with {len(failed_files)} failed file(s): {failed_files}")
+    else:
+        print("[SUMMARY] All requested files are in place.")
 
 
 if __name__ == "__main__":

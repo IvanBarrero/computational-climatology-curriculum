@@ -46,8 +46,8 @@ def _load_and_validate_static_var(
 
 
 def load_and_validate_data(data_dir: Path) -> tuple[xr.Dataset, xr.DataArray, xr.DataArray]:
-    """Load ERA5 hourly variables, surface geopotential, and land-sea mask with integrity checks."""
-    print("Loading hourly temperature and dewpoint datasets...")
+    """Load ERA5 hourly 2m temperature, surface geopotential, and land-sea mask."""
+    print("Loading hourly 2m temperature dataset...")
     # NOTE: Using chunks={"valid_time": -1, ...} loads all time steps per chunk.
     # For large multi-year datasets, consider tuning time chunks (e.g., {"valid_time": 8760})
     # to monitor RAM usage for Section 6 of your README.
@@ -57,14 +57,13 @@ def load_and_validate_data(data_dir: Path) -> tuple[xr.Dataset, xr.DataArray, xr
         chunks={"valid_time": -1, "latitude": -1, "longitude": -1},
         parallel=True,
     )
-    ds = ds.drop_vars(["number", "expver"], errors="ignore")
+    ds = ds.drop_vars(["number", "expver", "d2m"], errors="ignore")
 
-    # 1. Validate NaNs in meteorological variables
-    for var in ["t2m", "d2m"]:
-        nan_count = ds[var].isnull().sum().compute().item()
-        assert nan_count == 0, f"Validation Error: Found {nan_count} NaNs in '{var}'."
+    # 1. Validate NaNs in 2m temperature
+    nan_count = ds["t2m"].isnull().sum().compute().item()
+    assert nan_count == 0, f"Validation Error: Found {nan_count} NaNs in 't2m'."
 
-    # 2. Validate time continuity and uniqueness (2012–2025: 10 non-leap + 4 leap years)
+    # 2. Validate time continuity and uniqueness (2012-2025: 10 non-leap + 4 leap years)
     assert len(ds.valid_time) == len(np.unique(ds.valid_time)), (
         "Validation Error: Duplicate timestamps found in 'valid_time'."
     )
@@ -92,6 +91,7 @@ def load_and_validate_data(data_dir: Path) -> tuple[xr.Dataset, xr.DataArray, xr
     print("All data integrity and coordinate checks passed successfully.")
     return ds, z, lsm
 
+
 # ==============================================================================
 # PIPELINE SCHEMA (Next Steps to Implement)
 # ==============================================================================
@@ -102,44 +102,74 @@ def compute_elevation_masks(
 ) -> dict[str, xr.DataArray]:
     """Build land tier masks."""
     elevation_masks = {}
-    
+
     elevation_masks[TIER_LOWLANDS] = (land_mask > 0.5) & (elevation < 1000)
-    elevation_masks[TIER_MID_ANDES] = (land_mask > 0.5) & (elevation >= 1000) & (elevation <= 2500)
+    elevation_masks[TIER_MID_ANDES] = (
+        (land_mask > 0.5) & (elevation >= 1000) & (elevation <= 2500)
+    )
     elevation_masks[TIER_HIGH_ANDES] = (land_mask > 0.5) & (elevation > 2500)
 
     return elevation_masks
 
 
-def derive_moisture_variables(ds: xr.Dataset) -> xr.Dataset:
-    """Convert K to °C and compute vapor pressure (e, e_s) and Relative Humidity (RH)."""
-    # TODO: Convert t2m and d2m from Kelvin to Celsius
-    # TODO: Apply Bolton (1980) equations for e_s(T) and e(T_d)
-    # TODO: Compute RH = 100 * (e / e_s) and assign back to dataset with CF attributes
-    pass
+def prepare_temperature_celsius(ds: xr.Dataset) -> xr.Dataset:
+    """Convert t2m from Kelvin to degrees Celsius with CF attributes."""
+    t_celsius = ds.copy()
+    t_celsius["t2m"] = t_celsius["t2m"] - 273.15
+    t_celsius["t2m"].attrs["units"] = "degC"
+    t_celsius["t2m"].attrs["GRIB_units"] = "degC"
+    t_celsius["t2m"].attrs["standard_name"] = "air_temperature"
+    return t_celsius
 
 
 def compute_diurnal_climatology(
     ds: xr.Dataset,
     tier_masks: dict[str, xr.DataArray],
-    elevation: xr.DataArray,
 ) -> xr.Dataset:
-    """Shift UTC to COT (UTC-5) and compute hourly means, DTR, and lapse rates per tier."""
-    # TODO: Shift valid_time by -5 hours (COT = UTC-5) and extract local solar hour (0..23)
-    # TODO: Group by local hour (0..23) and compute mean T, e, and RH
-    # TODO: Aggregate spatially across each elevation mask and calculate DTR (max - min)
-    # TODO: Compute tier-mean elevation z_bar (in km) and tier-mean T_bar(h) (in °C)
-    # TODO: Compute near-surface environmental lapse rate Gamma(h) = -(T_j - T_i) / (z_j - z_i)
-    #       across adjacent elevation tiers (lowlands -> mid_andes, mid_andes -> high_andes)
-    pass
+    """Shift UTC to COT (UTC-5) and compute 24-hour hourly means and DTR per tier."""
+    
+    # Shift valid_time to COT (UTC-5) and extract Colombia Time (COT) hour (0..23)
+    ds_cot = ds.copy()
+    ds_cot["valid_time"] = ds_cot["valid_time"] - np.timedelta64(5, 'h')
+    
+    # Group by local hour and compute mean temperature across 2012-2025
+    da_hours = ds_cot["t2m"].groupby(ds_cot["valid_time"].dt.hour).mean()
+    
+    t_hours_tier_avgs = {}
+    dtr_tier = {}
+    weights = np.cos(np.deg2rad(da_hours["latitude"]))
+    
+    # Aggregate across each elevation tier mask and compute DTR (max - min)
+    for key, mask in tier_masks.items():
+        ds_hours_tier = da_hours.where(mask)
+        da_t_hours_tier_avg = ds_hours_tier.weighted(weights).mean(
+            dim=["latitude", "longitude"])
+        t_hours_tier_avgs[key] = da_t_hours_tier_avg
+        dtr_tier[key] = da_t_hours_tier_avg.max(dim="hour") - da_t_hours_tier_avg.min(dim="hour")
+    
+    # Build result DataSet
+    hourly_da = xr.concat(list(t_hours_tier_avgs.values()), dim="tier")
+    hourly_da = hourly_da.assign_coords(tier=list(tier_masks.keys()))
+    hourly_da.attrs["long_name"] = "Mean hourly 2m air temperature (COT)"
 
+    dtr_da = xr.concat(list(dtr_tier.values()), dim="tier")
+    dtr_da = dtr_da.assign_coords(tier=list(tier_masks.keys()))
+    dtr_da.attrs["long_name"] = "Diurnal temperature range (max - min, COT)"
+
+    diurnal_stats = xr.Dataset({"t2m_hourly_mean": hourly_da, "dtr": dtr_da},
+                               attrs={"timezone": "COT", "period": "2012-2025"})
+    return diurnal_stats
 
 def generate_figures(
-    elevation: xr.DataArray, diurnal_stats: xr.Dataset, output_dir: Path
+    elevation: xr.DataArray,
+    tier_masks: dict[str, xr.DataArray],
+    diurnal_stats: xr.Dataset,
+    output_dir: Path,
 ) -> None:
-    """Generate and save spatial elevation tier map and diurnal cycle plots."""
+    """Generate and save spatial elevation tier map and 24-hour diurnal cycle plot."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    # TODO: Plot and save 'andes_elevation_tiers_map.png' (showing land mask / elevation tiers)
-    # TODO: Plot and save 'diurnal_cycle_by_altitude.png' (T, e, RH, and/or lapse rate across tiers)
+    # TODO: Plot and save 'andes_elevation_tiers_map.png'
+    # TODO: Plot and save 'diurnal_cycle_by_altitude.png'
     pass
 
 
@@ -149,9 +179,9 @@ def main() -> None:
     elevation = geopotential / G0
 
     tier_masks = compute_elevation_masks(elevation, land_mask)
-    # ds = derive_moisture_variables(ds)
-    # diurnal_stats = compute_diurnal_climatology(ds, tier_masks, elevation)
-    # generate_figures(elevation, diurnal_stats, FIGURES_DIR)
+    ds = prepare_temperature_celsius(ds)
+    diurnal_stats = compute_diurnal_climatology(ds, tier_masks)
+    # generate_figures(elevation, tier_masks, diurnal_stats, FIGURES_DIR)
 
 
 if __name__ == "__main__":
