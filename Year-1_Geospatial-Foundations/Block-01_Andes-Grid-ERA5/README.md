@@ -89,6 +89,22 @@ Block-01_Andes-Grid-ERA5/
 
 ## 6. Engineering & Physical Takeaways *(To Be Completed)*
 
+### Chunking Benchmark Results & Analysis (20 GB RAM + HDD)
+
+| Configuration | Setup (s) | Compute (s) | Total (s) | Peak Mem (MB) | Layers | Tasks | Max Diff vs Ref |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `eager_load` | 1028.794 | 0.103 | 1028.897 | 12318.74 | — | 0 | — |
+| `per_file` | 4.817 | 17.711 | 22.528 | 4855.10 | 481 | 6412 | 7.02e-05 |
+| `Sub-monthly (168h / 7-day chunk)` | 6.240 | 26.068 | 32.307 | 3363.05 | 505 | 25976 | 8.13e-05 |
+| `Yearly (8760h / ~1-year chunk)` | 4.551 | 18.849 | 23.400 | 3666.19 | 481 | 6412 | 7.02e-05 |
+
+#### Key Findings
+
+* **Dask lazy evaluation vs. eager loading:** Using Dask provides a dramatic speedup over `eager_load` (~45× faster total time: `22.528 s` vs. `1028.897 s`). In `eager_load`, `setup_time_s` (`1028.794 s`, ~17.1 min) is heavy because all monthly files are read, decompressed, and loaded into memory upfront, reaching ~14.5 GB RAM in use and `1.3 GB` of swap on a 20 GB RAM + HDD machine. Once loaded into RAM, `compute_time_s` is very fast (`0.103 s`), whereas a dataset exceeding available memory would cause heavy disk I/O and swapping during computation as well.
+* **Monthly / per-file chunking (`valid_time: -1`):** `per_file` achieves the best total runtime (`22.528 s`, with `4.817 s` setup and `17.711 s` compute) and a compact Dask graph (`481` layers, `6,412` tasks) with `4855.10 MB` (~4.74 GB) peak memory. Because the input files are already organized per month, `valid_time: -1` aligns naturally with the file layout and avoids extra task splitting or scheduling overhead—though OS page caching from sequential runs can also influence compute times.
+* **Sub-monthly chunking (`valid_time: 168`):** The `168h` configuration achieves the lowest peak memory (`3363.05 MB`, ~3.28 GB) because smaller time slices keep less data in memory at once during reductions. The tradeoff is higher graph complexity (`505` layers, `25,976` tasks), longer setup (`6.240 s`), and higher compute time (`26.068 s`, `32.307 s` total) from extra task/scheduling overhead.
+* **Yearly chunking (`valid_time: 8760`) vs. monthly files:** Passing `valid_time: 8760` on monthly files produced the exact same graph (`481` layers, `6,412` tasks) and `max_diff_vs_ref` (`7.0245e-05`) as `per_file`, with `23.400 s` total time and `3666.19 MB` (~3.58 GB) peak memory. Small shifts in peak memory (~1.19 GB lower) and compute time (+1.138 s) relative to `per_file` are attributable to run-to-run variance, garbage collection, and OS caching rather than single-year chunking across monthly file boundaries.
+* **Numerical agreement & selected script configuration:** All lazy configurations match the `eager_load` reference snapshot closely (`max_diff_vs_ref` between `7.02e-05` and `8.13e-05` K), reflecting minor floating-point and reduction-order differences. **Monthly / per-file chunking (`valid_time: -1`)** is chosen for `process_andes_grid.py` and figure generation because it directly matches the monthly file structure, keeps the Dask graph lean (`6,412` tasks), delivers the fastest total runtime (`22.528 s`), and stays comfortably within the 20 GB RAM budget (`4855.10 MB` peak).
+
 > **[TODO — Document your observations upon completion]**
-> * **Memory & Chunking Performance:** Document Dask chunk sizes used (`time`, `latitude`, `longitude`), peak RAM usage, and runtime benchmarks.
 > * **Topographic & Diurnal Behavior:** Summarize how 24-hour temperature amplitude ($\text{DTR}$) and timing vary across the three elevation tiers on a `0.25°` ERA5 grid.
